@@ -27,8 +27,11 @@ read_globals = {
 	-- FrameXML objects
 	'ColorPickerFrame',
 	'CreateUnsecuredObjectPool',
+	'EditModeMagnetismManager',
 	'EditModeManagerFrame',
+	'EditModeSystemMixin',
 	'EditModeSystemSettingsDialog',
+	'EditModeUtil',
 	'EventRegistry',
 	'MinimalSliderWithSteppersMixin',
 	'UIParent',
@@ -58,7 +61,6 @@ read_globals = {
 
 	-- API
 	'CreateFrame',
-	'GetBuildInfo',
 	'InCombatLockdown',
 	'IsAltKeyDown',
 	'IsShiftKeyDown',

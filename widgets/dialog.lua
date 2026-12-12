@@ -34,20 +34,27 @@ function dialogMixin:Update(selection, point, x, y)
 	self:Layout()
 end
 
-function dialogMixin:RefreshWidgets()
+function dialogMixin:RefreshWidgets(layoutIfVisibilityChanges, targets)
+	local needsLayout = not layoutIfVisibilityChanges
 	for _, widget in next, self.Settings.widgets do
-		if widget.Refresh then
+		if targets and targets[widget.setting] then
+			widget:Setup(widget.setting)
+		elseif widget.Refresh then
+			local wasShown = not needsLayout and widget:IsShown()
 			widget:Refresh()
+			if not needsLayout and wasShown ~= widget:IsShown() then
+				needsLayout = true
+			end
 		end
 	end
 
-	if self:IsShown() then
+	if needsLayout and self:IsShown() then
 		self:Layout()
 	end
 end
 
 function dialogMixin:UpdateSettings()
-	internal.ReleaseAllPools()
+	internal:ReleaseAllPools()
 
 	self.Settings.widgets = table.wipe(self.Settings.widgets or {})
 
@@ -89,6 +96,11 @@ local function isDefaultPosition(parent)
 	end
 
 	return point == default.point and closeEnough(x, default.x) and closeEnough(y, default.y)
+end
+
+function dialogMixin:UpdatePosition(point, x, y)
+	self.Coords:Update(self.selection, point, x, y)
+	self.Buttons.ResetPositionButton:SetEnabled(not isDefaultPosition(self.selection.parent))
 end
 
 function dialogMixin:UpdateButtons()

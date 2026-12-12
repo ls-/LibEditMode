@@ -12,6 +12,17 @@ else
 	end
 end
 
+if lib.internal then
+	-- hide existing dialogs and such when upgrading
+	if lib.internal.dialog then
+		lib.internal.dialog:Hide()
+	end
+
+	if lib.internal.extension then
+		lib.internal.extension:Hide()
+	end
+end
+
 lib.internal = {} -- internal methods, do not use directly
 local internal = lib.internal
 
@@ -51,18 +62,13 @@ for _, mapName in next, {
 end
 
 local layoutNames = setmetatable(baseLayoutNames, {
-	__index = function(t, key)
-		if key > #baseLayoutNames then
+	__index = function(_, key)
+		if type(key) == 'number' and key > #baseLayoutNames then
 			-- the first indices are reserved for base layouts, and anything else are user-created,
 			-- although GetLayouts() doesn't return data for the base layouts, so we'll have to
 			-- substract and check
-			local layouts = lib.layoutCache
-			if (key - #baseLayoutNames) <= #layouts then
-				return layouts[key - #baseLayoutNames].layoutName
-			end
-		else
-			-- also work for 'Modern' and 'Classic'
-			rawget(t, key)
+			local layout = lib.layoutCache[key - #baseLayoutNames]
+			return layout and layout.layoutName
 		end
 	end
 })
@@ -84,10 +90,190 @@ local function resetSelection()
 		end
 
 		if not lib.isEditing then
+			selection:SetScript('OnUpdate', nil)
 			selection:Hide()
 			selection.isSelected = false
 		else
 			selection:ShowHighlighted()
+		end
+	end
+end
+
+local function getDialog()
+	if not internal.dialog then
+		internal.dialog = internal:CreateDialog()
+		internal.dialog:HookScript('OnHide', function()
+			resetSelection()
+		end)
+	end
+
+	return internal.dialog
+end
+
+local function getExtension()
+	if not internal.extension then
+		internal.extension = internal:CreateExtension()
+	end
+
+	return internal.extension
+end
+
+-- snapping logic, reusing EditModeMagnetismManager and bits from EditModeSystemMixin
+local selectionMagnetismMixin, getSnapOffset, hideSnapPreview, updateSnapPreview; do
+	selectionMagnetismMixin = {}
+
+	local function isSnapEnabled()
+		return EditModeManagerFrame and EditModeManagerFrame.IsSnapEnabled and EditModeManagerFrame:IsSnapEnabled()
+	end
+
+	-- the sides and center are scaled into UIParent's coordinate space, same as Blizzard's systems
+	function selectionMagnetismMixin:GetScaledSelectionSides()
+		local left, bottom, width, height = self:GetRect()
+		local scale = self:GetEffectiveScale() / UIParent:GetEffectiveScale()
+		return left * scale, (left + width) * scale, bottom * scale, (bottom + height) * scale
+	end
+
+	function selectionMagnetismMixin:GetScaledSelectionCenter()
+		local centerX, centerY = self:GetCenter()
+		local scale = self:GetEffectiveScale() / UIParent:GetEffectiveScale()
+		return centerX * scale, centerY * scale
+	end
+
+	function selectionMagnetismMixin:HasValidSelectionRect()
+		return self:GetRect() ~= nil
+	end
+
+	-- Blizzard's version checks for frames anchored to the system itself, but frames will be
+	-- anchored to the selection's parent, not the selection
+	function selectionMagnetismMixin:IsFrameAnchoredToMe(frame)
+		for index = 1, frame:GetNumPoints() do
+			local _, relativeTo = frame:GetPoint(index)
+			if relativeTo and (relativeTo == self.parent or self:IsFrameAnchoredToMe(relativeTo)) then
+				return true
+			end
+		end
+
+		return false
+	end
+
+	-- re-use stateless geometry checks from EditModeSystemMixin
+	for _, method in next, {
+		'GetFrameMagneticEligibility',
+		'IsToTheLeftOfFrame',
+		'IsToTheRightOfFrame',
+		'IsAboveFrame',
+		'IsBelowFrame',
+		'IsVerticallyAlignedWithFrame',
+		'IsHorizontallyAlignedWithFrame',
+	} do
+		selectionMagnetismMixin[method] = EditModeSystemMixin[method]
+	end
+
+
+	-- add our frames when anyone asks for magnetic frames to snap to, for intercompatibility
+	EventRegistry:RegisterCallback('EditModeExternal.addMagneticFrames', function(_, magneticFrames)
+		if lib.hookVersion == MINOR then
+			for _, selection in next, lib.frameSelections do
+				if selection:IsVisible() and selection:HasValidSelectionRect() then
+					magneticFrames[selection] = true
+				end
+			end
+		end
+	end)
+
+	-- EditModeMagnetismManager's lookup methods only read state and return new tables, but they
+	-- only consider frames registered with the manager, and registering ours would taint Edit Mode.
+	-- Instead we call them on a proxy with its own list of magnetic frames (Blizzard's and those
+	-- through the custom callback above), which reads everything else (range, grid lines, UIParent
+	-- bounds) from the real manager.
+	local magnetismProxy = setmetatable({magneticFrames = {}}, {__index = EditModeMagnetismManager})
+
+	local function getMagneticFrameInfos(selection)
+		if not (isSnapEnabled() and selection:HasValidSelectionRect()) then
+			return
+		end
+
+		local magneticFrames = magnetismProxy.magneticFrames
+		table.wipe(magneticFrames)
+
+		for frame in next, EditModeMagnetismManager.magneticFrames do
+			magneticFrames[frame] = true
+		end
+
+		-- let all addons (including ourselves) add their frames
+		EventRegistry:TriggerEvent('EditModeExternal.addMagneticFrames', magneticFrames, selection)
+		magneticFrames[selection] = nil
+
+		return magnetismProxy:GetMagneticFrameInfos(selection)
+	end
+
+	local function getPointPosition(point, left, right, bottom, top)
+		local x = (point:find('LEFT') and left) or (point:find('RIGHT') and right) or (left + right) / 2
+		local y = (point:find('TOP') and top) or (point:find('BOTTOM') and bottom) or (bottom + top) / 2
+		return x, y
+	end
+
+	-- returns the offset (in the parent's coordinate space) needed to snap, mirroring what
+	-- EditModeSystemMixin:SnapToFrame does, without anchoring to the frame we snap to
+	function getSnapOffset(selection)
+		local infos = getMagneticFrameInfos(selection)
+		if not infos then
+			return
+		end
+
+		local left, right, bottom, top = selection:GetScaledSelectionSides()
+		local offsetX, offsetY = 0, 0
+		for _, info in next, infos do
+			local targetLeft, targetRight, targetBottom, targetTop
+			if info.frame == UIParent then
+				local uiLeft, uiBottom, uiWidth, uiHeight = UIParent:GetRect()
+				targetLeft, targetRight, targetBottom, targetTop = uiLeft, uiLeft + uiWidth, uiBottom, uiBottom + uiHeight
+			else
+				targetLeft, targetRight, targetBottom, targetTop = info.frame:GetScaledSelectionSides()
+			end
+
+			local x, y = getPointPosition(info.point, left, right, bottom, top)
+			local targetX, targetY = getPointPosition(info.relativePoint, targetLeft, targetRight, targetBottom, targetTop)
+			if info.isCornerSnap then
+				offsetX, offsetY = targetX - x, targetY - y
+			elseif info.isHorizontal then
+				offsetX = targetX + info.offset - x
+			else
+				offsetY = targetY + info.offset - y
+			end
+		end
+
+		local scale = UIParent:GetEffectiveScale() / selection.parent:GetEffectiveScale()
+		return offsetX * scale, offsetY * scale
+	end
+
+	local snapLinePool
+	function hideSnapPreview()
+		if snapLinePool then
+			snapLinePool:ReleaseAll()
+		end
+	end
+
+	function updateSnapPreview(selection)
+		hideSnapPreview()
+
+		local infos = getMagneticFrameInfos(selection)
+		if not infos then
+			return
+		end
+
+		if not snapLinePool then
+			-- separate from EditModeManagerFrame's line pool to avoid tainting it
+			local container = CreateFrame('Frame', nil, UIParent)
+			container:SetFrameStrata('HIGH')
+			container:SetAllPoints()
+			snapLinePool = EditModeUtil.CreateLinePool(container, 'MagnetismPreviewLineTemplate')
+		end
+
+		for _, info in next, infos do
+			for _, anchor in next, EditModeMagnetismManager:GetPreviewLineAnchors(info) do
+				snapLinePool:Acquire():Setup(info, anchor)
+			end
 		end
 	end
 end
@@ -100,6 +286,7 @@ local function onDragStart(self)
 
 	self:RegisterEvent('PLAYER_REGEN_DISABLED')
 	self.parent:StartMoving()
+	self:SetScript('OnUpdate', updateSnapPreview)
 end
 
 local function normalizePosition(frame)
@@ -165,12 +352,16 @@ local function updatePosition(selection, xDelta, yDelta)
 
 	internal:TriggerCallback(parent, point, x, y)
 
-	if selection.isSelected then
-		internal.dialog:Update(selection, point, x, y)
+	local dialog = internal.dialog
+	if selection.isSelected and dialog and dialog.selection == selection and dialog:IsVisible() then
+		dialog:UpdatePosition(point, x, y)
 	end
 end
 
 local function onDragStop(self)
+	self:SetScript('OnUpdate', nil)
+	hideSnapPreview()
+
 	if InCombatLockdown() then
 		return
 	end
@@ -179,8 +370,10 @@ local function onDragStop(self)
 	parent:StopMovingOrSizing()
 	self:UnregisterEvent('PLAYER_REGEN_DISABLED')
 
-	-- TODO: snap position to grid
-	-- FrameXML/EditModeUtil.lua
+	local snapX, snapY = getSnapOffset(self)
+	if snapX then
+		parent:AdjustPointsOffset(snapX, snapY)
+	end
 
 	updatePosition(self)
 end
@@ -191,6 +384,10 @@ local function onMouseDown(self) -- replacement for EditModeSystemMixin:SelectSy
 		return
 	end
 
+	if self.isSelected and internal.dialog and internal.dialog.selection == self and internal.dialog:IsShown() then
+		return
+	end
+
 	EventRegistry:TriggerEvent('EditModeExternal.hideDialog')
 	EditModeManagerFrame:ClearSelectedSystem() -- taint
 
@@ -198,11 +395,38 @@ local function onMouseDown(self) -- replacement for EditModeSystemMixin:SelectSy
 		self.parent:SetMovable(true)
 		self:ShowSelected(true)
 
-		if internal.dialog.selection ~= self then
-			internal.dialog:Reset()
+		local dialog = getDialog()
+		if dialog.selection ~= self then
+			dialog:Reset()
 		end
 
-		internal.dialog:Update(self)
+		dialog:Update(self)
+	end
+end
+
+-- as of 11.2 the selection template requires a system name to work correctly
+local function createSystemInfo(frame, name)
+	return {
+		GetSystemName = function()
+			return name or frame.editModeName or frame:GetName()
+		end
+	}
+end
+
+local function setSelectionHandlers(selection)
+	selection:SetScript('OnMouseDown', onMouseDown)
+	selection:SetScript('OnDragStart', onDragStart)
+	selection:SetScript('OnDragStop', onDragStop)
+	selection:SetScript('OnEvent', onDragStop)
+	Mixin(selection, selectionMagnetismMixin)
+end
+
+-- rebind selections created by older versions of the library
+for frame, selection in next, lib.frameSelections do
+	setSelectionHandlers(selection)
+
+	if not selection.system then
+		selection.system = createSystemInfo(frame)
 	end
 end
 
@@ -220,6 +444,7 @@ end
 local function onEditModeExit()
 	lib.isEditing = false
 
+	hideSnapPreview()
 	resetDialogs()
 	resetSelection()
 
@@ -242,7 +467,7 @@ local function onEditModeChanged(_, layoutInfo)
 		end
 
 		-- update dialog
-		if internal.dialog and internal.dialog.selection then
+		if internal.dialog and internal.dialog.selection and internal.dialog:IsVisible() then
 			internal.dialog:Update(internal.dialog.selection)
 		end
 
@@ -373,7 +598,7 @@ do -- deal with hooks and events
 			local isKnownSystem = lib.systemSettings[systemID] or lib.systemButtons[systemID]
 			local isKnownSubSystem = subSystemID and ((lib.subSystemSettings[systemID] and lib.subSystemSettings[systemID][subSystemID]) or (lib.subSystemButtons[systemID] and lib.subSystemButtons[systemID][subSystemID]))
 			if isKnownSystem or isKnownSubSystem then
-				internal.extension:Update(systemID, isKnownSubSystem and subSystemID or nil)
+				getExtension():Update(systemID, isKnownSubSystem and subSystemID or nil)
 			end
 		end
 	end)
@@ -387,8 +612,10 @@ end
 
 -- custom global callback hook that all addons that add custom dialogs should respond to
 EventRegistry:RegisterCallback('EditModeExternal.hideDialog', function()
-	resetDialogs()
-	resetSelection()
+	if lib.hookVersion == MINOR then
+		resetDialogs()
+		resetSelection()
+	end
 end)
 
 --[[ LibEditMode:AddFrame(_frame, callback, default_) ![](https://img.shields.io/badge/function-blue)
@@ -406,35 +633,25 @@ The `default` table must contain the following entries:
 * `y`: vertical offset from the anchor point _(number)_
 --]]
 function lib:AddFrame(frame, callback, default, name)
-	local selection = CreateFrame('Frame', nil, frame, 'EditModeSystemSelectionTemplate')
-	selection:SetAllPoints()
-	selection:SetScript('OnMouseDown', onMouseDown)
-	selection:SetScript('OnDragStart', onDragStart)
-	selection:SetScript('OnDragStop', onDragStop)
-	selection:SetScript('OnEvent', onDragStop)
-	selection:Hide()
+	local selection = lib.frameSelections[frame]
+	if not selection then
+		selection = CreateFrame('Frame', nil, frame, 'EditModeSystemSelectionTemplate')
+		selection:SetAllPoints()
+		selection:Hide()
+		setSelectionHandlers(selection)
 
-	-- as of 11.2 the template requires a system name to work correctly
-	selection.system = {
-		GetSystemName = function()
-			return name or frame.editModeName or frame:GetName()
-		end
-	}
+		lib.frameSelections[frame] = selection
+	end
 
-	lib.frameSelections[frame] = selection
+	selection.system = createSystemInfo(frame, name)
 	lib.frameCallbacks[frame] = callback
 	lib.frameDefaults[frame] = default
 
 	if not internal.dialog then
-		internal.dialog = internal:CreateDialog()
-		internal.dialog:HookScript('OnHide', function()
-			resetSelection()
-		end)
+		getDialog()
 
 		-- fetch layout info in case EDIT_MODE_LAYOUTS_UPDATED already fired
-		if lib.layoutCache then
-			onEditModeChanged(nil, C_EditMode.GetLayouts()) -- introduces a little latency
-		end
+		onEditModeChanged(nil, C_EditMode.GetLayouts()) -- introduces a little latency
 	end
 
 	if lib.isEditing then
@@ -469,7 +686,7 @@ function lib:EnableFrameSetting(frame, settingName)
 		for _, setting in next, settings do
 			if setting.name == settingName then
 				setting.disabled = false
-				internal.dialog:Update(internal.dialog.selection)
+				lib:RefreshFrameSettings(frame)
 				break
 			end
 		end
@@ -488,7 +705,7 @@ function lib:DisableFrameSetting(frame, settingName)
 		for _, setting in next, settings do
 			if setting.name == settingName then
 				setting.disabled = true
-				internal.dialog:Update(internal.dialog.selection)
+				lib:RefreshFrameSettings(frame)
 				break
 			end
 		end
@@ -528,13 +745,26 @@ function lib:AddFrameSettingsButtons(frame, buttons)
 	end
 end
 
---[[ LibEditMode:RefreshFrameSettings(_frame_) ![](https://img.shields.io/badge/function-blue)
+--[[ LibEditMode:RefreshFrameSettings(_frame_, _settings_) ![](https://img.shields.io/badge/function-blue)
 Refresh the dialog attached to the frame.
+
+* `settings`: an optional array of settings registered with [AddFrameSettings](#libeditmodeaddframesettingsframe-settings-).
+  Refreshes the values of those settings and updates widget visibility and enabled state.
+  Omit the array to rebuild the whole dialog, for example after replacing the settings list.
 --]]
-function lib:RefreshFrameSettings(frame)
+function lib:RefreshFrameSettings(frame, settings)
 	local selection = lib.frameSelections[frame]
 	if selection and internal.dialog and internal.dialog.selection == selection and internal.dialog:IsVisible() then
-		internal.dialog:Update(selection)
+		if settings then
+			if #settings == 0 then return end
+			local targets = {}
+			for _, setting in ipairs(settings) do
+				targets[setting] = true
+			end
+			internal.dialog:RefreshWidgets(false, targets)
+		else
+			internal.dialog:Update(selection)
+		end
 	end
 end
 
@@ -568,14 +798,10 @@ function lib:AddSystemSettings(systemID, settings, subSystemID)
 		end
 	end
 
-	if not internal.extension then
-		internal.extension = internal:CreateExtension()
-	end
+	getExtension()
 
 	-- fetch layout info in case EDIT_MODE_LAYOUTS_UPDATED already fired
-	if lib.layoutCache then
-		onEditModeChanged(nil, C_EditMode.GetLayouts()) -- introduces a little latency
-	end
+	onEditModeChanged(nil, C_EditMode.GetLayouts()) -- introduces a little latency
 end
 
 --[[ LibEditMode:EnableSystemSetting(_systemID, settingName[, subSystemID]_) ![](https://img.shields.io/badge/function-blue)
@@ -591,7 +817,7 @@ function lib:EnableSystemSetting(systemID, settingName, subSystemID)
 		for _, setting in next, settings do
 			if setting.name == settingName then
 				setting.disabled = false
-				internal.extension:Update(internal.extension.systemID, internal.extension.subSystemID)
+				internal:RefreshSystemSettings(systemID)
 				break
 			end
 		end
@@ -611,7 +837,7 @@ function lib:DisableSystemSetting(systemID, settingName, subSystemID)
 		for _, setting in next, settings do
 			if setting.name == settingName then
 				setting.disabled = true
-				internal.extension:Update(internal.extension.systemID, internal.extension.subSystemID)
+				internal:RefreshSystemSettings(systemID)
 				break
 			end
 		end
@@ -648,14 +874,10 @@ function lib:AddSystemSettingsButtons(systemID, buttons, subSystemID)
 		end
 	end
 
-	if not internal.extension then
-		internal.extension = internal:CreateExtension()
-	end
+	getExtension()
 
 	-- fetch layout info in case EDIT_MODE_LAYOUTS_UPDATED already fired
-	if lib.layoutCache then
-		onEditModeChanged(nil, C_EditMode.GetLayouts()) -- introduces a little latency
-	end
+	onEditModeChanged(nil, C_EditMode.GetLayouts()) -- introduces a little latency
 end
 
 --[[ LibEditMode:RegisterCallback(_event, callback_) ![](https://img.shields.io/badge/function-blue)
@@ -763,6 +985,13 @@ end
 function internal:TriggerCallback(frame, ...)
 	if lib.frameCallbacks[frame] then
 		securecallfunction(lib.frameCallbacks[frame], frame, layoutNames[lib.activeLayout], ...)
+	end
+end
+
+function internal:RefreshSystemSettings(systemID)
+	local extension = internal.extension
+	if extension and extension.systemID == systemID and extension:IsVisible() then
+		extension:Update(extension.systemID, extension.subSystemID)
 	end
 end
 

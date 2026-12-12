@@ -18,7 +18,7 @@ function extensionMixin:Update(systemID, subSystemID)
 	self.systemID = systemID
 	self.subSystemID = subSystemID
 
-	internal.ReleaseAllPools()
+	internal:ReleaseAllPools()
 
 	local numSettings = self:UpdateSettings()
 	if numSettings == 0 then
@@ -36,14 +36,19 @@ function extensionMixin:Update(systemID, subSystemID)
 	self:Layout()
 end
 
-function extensionMixin:RefreshWidgets()
+function extensionMixin:RefreshWidgets(layoutIfVisibilityChanges)
+	local needsLayout = not layoutIfVisibilityChanges
 	for _, widget in next, self.Settings.widgets do
 		if widget.Refresh then
+			local wasShown = not needsLayout and widget:IsShown()
 			widget:Refresh()
+			if not needsLayout and wasShown ~= widget:IsShown() then
+				needsLayout = true
+			end
 		end
 	end
 
-	if self:IsShown() then
+	if needsLayout and self:IsShown() then
 		self:Layout()
 	end
 end
@@ -102,7 +107,7 @@ function extensionMixin:ResetSettings()
 	if num > 0 then
 		for _, data in next, settings do
 			if data.set then
-				data.set(lib:GetActiveLayoutName(), data.default)
+				data.set(lib:GetActiveLayoutName(), data.default, true)
 			end
 		end
 
