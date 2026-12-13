@@ -16,13 +16,10 @@ ignore = {
 	'631', -- line is too long
 }
 
-exclude_files = {
-	'tests/*',
-}
-
 read_globals = {
 	-- stdlib
 	table = {fields = {'wipe'}},
+	math = {fields = {'round'}},
 
 	-- FrameXML objects
 	'ColorPickerFrame',
@@ -34,6 +31,8 @@ read_globals = {
 	'EditModeUtil',
 	'EventRegistry',
 	'MinimalSliderWithSteppersMixin',
+	'ResizeLayoutMixin',
+	'ScrollUtil',
 	'UIParent',
 	'SettingsTooltip',
 	'DefaultTooltipMixin',
@@ -44,6 +43,7 @@ read_globals = {
 	'CreateMinimalSliderFormatter',
 	'GenerateClosure',
 	'Mixin',
+	'Round',
 
 	-- FrameXML constants
 	'DISABLED_FONT_COLOR',
