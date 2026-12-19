@@ -48,8 +48,8 @@ lib.subSystemSettings = lib.subSystemSettings or {}
 lib.systemButtons = lib.systemButtons or {}
 lib.subSystemButtons = lib.subSystemButtons or {}
 
-lib.defaultSystemSettingsToRemove = lib.defaultSystemSettingsToRemove or {}
-lib.defaultSubSystemSettingsToRemove = lib.defaultSubSystemSettingsToRemove or {}
+lib.hiddenSystemSettings = lib.hiddenSystemSettings or {}
+lib.hiddenSubSystemSettings = lib.hiddenSubSystemSettings or {}
 
 lib.layoutCache = lib.layoutCache or {}
 
@@ -685,32 +685,32 @@ do -- deal with hooks and events
 		end
 	end)
 
-	local function removeSettingsFromDialog(settings)
-		for _, setting in next, settings do
-			for _, control in next, {EditModeSystemSettingsDialog.Settings:GetChildren()} do
-				if control.setting == setting then
-					control:Hide()
-				end
-			end
-		end
-	end
 
 	hooksecurefunc(EditModeSystemSettingsDialog, 'UpdateSettings', function(self, systemFrame)
-		if lib.hookVersion == MINOR then
+		if lib.hookVersion == MINOR and systemFrame == self.attachedToSystem then
 			local systemID = systemFrame.system
 			local subSystemID = systemFrame.systemIndex
-			local defaultSystemSettings = lib.defaultSystemSettingsToRemove[systemID]
-			local defaultSubSystemSettings = subSystemID and (lib.defaultSubSystemSettingsToRemove[systemID] and lib.defaultSubSystemSettingsToRemove[systemID][subSystemID])
-			if defaultSystemSettings or defaultSubSystemSettings then
-				if defaultSystemSettings then
-					removeSettingsFromDialog(defaultSystemSettings)
+			local hiddenSystemSettings = lib.hiddenSystemSettings[systemID]
+			local hiddenSubSystemSettings = subSystemID and (lib.hiddenSubSystemSettings[systemID] and lib.hiddenSubSystemSettings[systemID][subSystemID])
+			if hiddenSystemSettings or hiddenSubSystemSettings then
+				local hasSettings
+				for _, control in next, {self.Settings:GetChildren()} do
+					if control:IsShown() then
+						local setting = control.setting
+						if (hiddenSystemSettings and hiddenSystemSettings[setting]) or (hiddenSubSystemSettings and hiddenSubSystemSettings[setting]) then
+							control:Hide()
+						else
+							hasSettings = true
+						end
+					end
 				end
 
-				if defaultSubSystemSettings then
-					removeSettingsFromDialog(defaultSubSystemSettings)
+				if not hasSettings then
+					-- mimic what UpdateSettings does for systems without settings
+					self.Settings:Hide()
+					self.Buttons:ClearAllPoints()
+					self.Buttons:SetPoint('TOP', self.Title, 'BOTTOM', 0, -12)
 				end
-
-				self:Layout()
 			end
 		end
 	end)
@@ -1129,43 +1129,48 @@ function lib:AddSystemSettingsButtons(systemID, buttons, subSystemID)
 	onEditModeChanged(nil, C_EditMode.GetLayouts()) -- introduces a little latency
 end
 
---[[ LibEditMode:RemoveDefaultSystemSettings(_systemID, settings[, subSystemID]_) ![](https://img.shields.io/badge/function-blue)
-Remove settings for a Blizzard system.
+--[[ LibEditMode:RemoveDefaultSystemSetting(_systemID, setting[, subSystemID]_) ![](https://img.shields.io/badge/function-blue)
+Hide a setting from a Blizzard system's dialog in the Edit Mode.
 
 * `systemID`: the ID of a system registered with the Edit Mode. See [`Enum.EditModeSystem`](https://warcraft.wiki.gg/wiki/EDIT_MODE_LAYOUTS_UPDATED).
-* `settings`: table containing [SettingObject](Types#settingobject) entries _(table, number indexed)_
+* `setting`: the ID of a setting belonging to the system. See `Enum.EditMode...Setting`.
 * `subSystemID`: optional ID of a subsystem of a system registered with the Edit Mode. See [`Enum.EditMode...SystemIndices`](https://github.com/Gethe/wow-ui-source/blob/live/Interface/AddOns/Blizzard_APIDocumentationGenerated/EditModeManagerConstantsDocumentation.lua).
+
+This only hides the setting from the dialog, its value in the layout still applies to the system.  
+Settings hidden for a system are also hidden for all its subsystems, in addition to the ones hidden for the subsystem itself.
 
 Example:
 
 ```lua
--- Removes orientation settings from all action bars.
-LEM:RemoveDefaultSystemSettings(Enum.EditModeSystem.ActionBar, {Enum.EditModeActionBarSetting.Orientation})
+-- Hides the orientation setting for all action bars.
+LEM:RemoveDefaultSystemSetting(Enum.EditModeSystem.ActionBar, Enum.EditModeActionBarSetting.Orientation)
 
--- Removes the hide art setting from the main action bar specifically.
-LEM:RemoveDefaultSystemSettings(Enum.EditModeSystem.ActionBar, {Enum.EditModeActionBarSetting.HideBarArt}, Enum.EditModeActionBarSystemIndices.MainBar)
+-- Hides the hide bar art setting for the main action bar only.
+LEM:RemoveDefaultSystemSetting(Enum.EditModeSystem.ActionBar, Enum.EditModeActionBarSetting.HideBarArt, Enum.EditModeActionBarSystemIndices.MainBar)
 --]]
-function lib:RemoveDefaultSystemSettings(systemID, settings, subSystemID)
+function lib:RemoveDefaultSystemSetting(systemID, setting, subSystemID)
+	if type(systemID) ~= 'number' then
+		error('systemID must be a number', 2)
+	elseif type(setting) ~= 'number' then
+		error('setting must be a number', 2)
+	end
+
 	if subSystemID then
-		if not lib.defaultSubSystemSettingsToRemove[systemID] then
-			lib.defaultSubSystemSettingsToRemove[systemID] = {}
+		if not lib.hiddenSubSystemSettings[systemID] then
+			lib.hiddenSubSystemSettings[systemID] = {}
 		end
 
-		if not lib.defaultSubSystemSettingsToRemove[systemID][subSystemID] then
-			lib.defaultSubSystemSettingsToRemove[systemID][subSystemID] = {}
+		if not lib.hiddenSubSystemSettings[systemID][subSystemID] then
+			lib.hiddenSubSystemSettings[systemID][subSystemID] = {}
 		end
 
-		for _, setting in next, settings do
-			table.insert(lib.defaultSubSystemSettingsToRemove[systemID][subSystemID], setting)
-		end
+		lib.hiddenSubSystemSettings[systemID][subSystemID][setting] = true
 	else
-		if not lib.defaultSystemSettingsToRemove[systemID] then
-			lib.defaultSystemSettingsToRemove[systemID] = {}
+		if not lib.hiddenSystemSettings[systemID] then
+			lib.hiddenSystemSettings[systemID] = {}
 		end
 
-		for _, setting in next, settings do
-			table.insert(lib.defaultSystemSettingsToRemove[systemID], setting)
-		end
+		lib.hiddenSystemSettings[systemID][setting] = true
 	end
 end
 
